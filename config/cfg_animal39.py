@@ -217,5 +217,8 @@ doq_qmin = 0
 doq_qmax = 0
 # Encoder classification variant: "logit_scale" or "localization_consistency".
 doq_cls_loss_type = "logit_scale"
+# Apply the DOQ modifier to the classification loss. When False, DOQ query
+# selection still runs but the classification loss behaves as if DOQ were off.
+doq_apply_cls_loss = True
 # Varifocal alpha used only by "localization_consistency".
 doq_consistency_alpha = 0.75

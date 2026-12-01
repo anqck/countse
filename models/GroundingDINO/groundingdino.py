@@ -822,6 +822,7 @@ class SetCriterion(nn.Module):
         gl_norm_mode: str = "unit",
         doq_cls_loss_type: str = "logit_scale",
         doq_consistency_alpha: float = 0.75,
+        doq_apply_cls_loss: bool = True,
     ):
         """Create the criterion.
         Parameters:
@@ -833,6 +834,8 @@ class SetCriterion(nn.Module):
                 "localization_consistency".
             doq_consistency_alpha: Negative-token varifocal weight used by
                 "localization_consistency".
+            doq_apply_cls_loss: If False, the classification loss ignores DOQ
+                outputs and behaves as if DOQ were disabled.
 
         DM-Count loss parameters (only used when `loss_dm` weight > 0):
             dm_ot_reg: Sinkhorn entropic regularization strength.
@@ -862,6 +865,7 @@ class SetCriterion(nn.Module):
             raise ValueError(f"Unknown DOQ classification loss type: {doq_cls_loss_type}")
         self.doq_cls_loss_type = doq_cls_loss_type
         self.doq_consistency_alpha = float(doq_consistency_alpha)
+        self.doq_apply_cls_loss = bool(doq_apply_cls_loss)
 
         # DM-Count distribution-matching loss components.
         self.dm_stride = dm_stride
@@ -1240,6 +1244,8 @@ class SetCriterion(nn.Module):
 
     def _prepare_doq_classification(self, outputs):
         """Attach the configured DOQ modifier after intermediate matching."""
+        if not self.doq_apply_cls_loss:
+            return
         doq_out = outputs.get("doq_out", None)
         interm_outputs = outputs.get("interm_outputs", None)
         if doq_out is None or interm_outputs is None:
@@ -1683,6 +1689,7 @@ def build_groundingdino(args):
         gl_norm_mode=getattr(args, "density_gl_norm_mode", "unit"),
         doq_cls_loss_type=getattr(args, "doq_cls_loss_type", "logit_scale"),
         doq_consistency_alpha=getattr(args, "doq_consistency_alpha", 0.75),
+        doq_apply_cls_loss=getattr(args, "doq_apply_cls_loss", True),
     )
     criterion.to(device)
     postprocessors = {
