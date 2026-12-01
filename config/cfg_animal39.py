@@ -222,3 +222,11 @@ doq_cls_loss_type = "logit_scale"
 doq_apply_cls_loss = True
 # Varifocal alpha used only by "localization_consistency".
 doq_consistency_alpha = 0.75
+# Localization-consistency scope: "interm" (encoder only) or "all" (encoder + all decoder layers).
+doq_consistency_scope = "interm"
+# Localization quality metric for "localization_consistency":
+# "point_exp" or "point_gaussian" (for point-annotated counting such as Animal39),
+# or "box_iou" (for full 4D bounding-box detection).
+doq_consistency_quality_type = "point_exp"
+# Normalized center-distance scale (sigma) for "point_exp" and "point_gaussian".
+doq_consistency_point_sigma = 0.1

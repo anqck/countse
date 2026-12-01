@@ -533,6 +533,40 @@ class TestDOQConfigGuard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "doq_cls_loss_type"):
             validate_doq_config(SimpleNamespace(doq_cls_loss_type="unknown"))
 
+    def test_accepts_valid_consistency_scopes_and_quality_types(self):
+        from util.doq_config_guard import validate_doq_config
+
+        for scope in ("interm", "all"):
+            for quality_type in ("box_iou", "point_exp", "point_gaussian"):
+                with self.subTest(scope=scope, quality_type=quality_type):
+                    args = SimpleNamespace(
+                        doq_cls_loss_type="localization_consistency",
+                        doq_consistency_scope=scope,
+                        doq_consistency_quality_type=quality_type,
+                        doq_consistency_point_sigma=0.1,
+                    )
+                    self.assertEqual(
+                        validate_doq_config(args), "localization_consistency"
+                    )
+
+    def test_rejects_invalid_consistency_scope_quality_and_sigma(self):
+        from util.doq_config_guard import validate_doq_config
+
+        with self.assertRaisesRegex(ValueError, "doq_consistency_scope"):
+            validate_doq_config(SimpleNamespace(doq_consistency_scope="decoder"))
+
+        with self.assertRaisesRegex(ValueError, "doq_consistency_quality_type"):
+            validate_doq_config(
+                SimpleNamespace(doq_consistency_quality_type="unknown")
+            )
+
+        for bad_sigma in (0.0, -0.1, float("nan"), float("inf"), "bad"):
+            with self.subTest(bad_sigma=bad_sigma):
+                with self.assertRaisesRegex(ValueError, "doq_consistency_point_sigma"):
+                    validate_doq_config(
+                        SimpleNamespace(doq_consistency_point_sigma=bad_sigma)
+                    )
+
     def test_rejects_legacy_additive_loss_weight(self):
         from util.doq_config_guard import validate_doq_config
 
@@ -645,6 +679,22 @@ class TestMainDOQConfigGuard(unittest.TestCase):
                 )
                 self.assertNotIn("doq_loss_coef", log_text)
                 self.assertEqual([s for s in sleep_calls if s > 0], [])
+
+    def test_main_accepts_consistency_scope_quality_and_sigma_options(self):
+        main_mod = self._import_main()
+
+        log_text, sleep_calls = self._run_main_until_model_build(
+            main_mod,
+            options={
+                "use_dynamic_query_selection": True,
+                "doq_cls_loss_type": "localization_consistency",
+                "doq_consistency_scope": "all",
+                "doq_consistency_quality_type": "point_exp",
+                "doq_consistency_point_sigma": 0.1,
+            },
+        )
+        self.assertNotIn("doq_loss_coef", log_text)
+        self.assertEqual([s for s in sleep_calls if s > 0], [])
 
 
 if __name__ == "__main__":

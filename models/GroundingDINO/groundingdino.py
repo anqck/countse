@@ -15,6 +15,7 @@
 # Copyright (c) 2020 SenseTime. All Rights Reserved.
 # ------------------------------------------------------------------------
 import copy
+import math
 from collections import Counter
 from tokenize import tokenize
 from typing import List
@@ -823,6 +824,9 @@ class SetCriterion(nn.Module):
         doq_cls_loss_type: str = "logit_scale",
         doq_consistency_alpha: float = 0.75,
         doq_apply_cls_loss: bool = True,
+        doq_consistency_scope: str = "interm",
+        doq_consistency_quality_type: str = "box_iou",
+        doq_consistency_point_sigma: float = 0.1,
     ):
         """Create the criterion.
         Parameters:
@@ -836,6 +840,12 @@ class SetCriterion(nn.Module):
                 "localization_consistency".
             doq_apply_cls_loss: If False, the classification loss ignores DOQ
                 outputs and behaves as if DOQ were disabled.
+            doq_consistency_scope: Stage scope for "localization_consistency",
+                either "interm" (encoder only) or "all" (encoder and all decoder layers).
+            doq_consistency_quality_type: Quality target metric for
+                "localization_consistency": "box_iou", "point_exp", or "point_gaussian".
+            doq_consistency_point_sigma: Normalized center-distance scale for
+                "point_exp" and "point_gaussian".
 
         DM-Count loss parameters (only used when `loss_dm` weight > 0):
             dm_ot_reg: Sinkhorn entropic regularization strength.
@@ -863,9 +873,30 @@ class SetCriterion(nn.Module):
         self.focal_gamma = focal_gamma
         if doq_cls_loss_type not in {"logit_scale", "localization_consistency"}:
             raise ValueError(f"Unknown DOQ classification loss type: {doq_cls_loss_type}")
+        if doq_consistency_scope not in {"interm", "all"}:
+            raise ValueError(f"Unknown DOQ consistency scope: {doq_consistency_scope}")
+        if doq_consistency_quality_type not in {"box_iou", "point_exp", "point_gaussian"}:
+            raise ValueError(
+                f"Unknown DOQ consistency quality type: {doq_consistency_quality_type}"
+            )
+        try:
+            point_sigma = float(doq_consistency_point_sigma)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid doq_consistency_point_sigma={doq_consistency_point_sigma!r}; "
+                "expected finite value > 0."
+            ) from exc
+        if not math.isfinite(point_sigma) or point_sigma <= 0.0:
+            raise ValueError(
+                f"Invalid doq_consistency_point_sigma={doq_consistency_point_sigma!r}; "
+                "expected finite value > 0."
+            )
         self.doq_cls_loss_type = doq_cls_loss_type
         self.doq_consistency_alpha = float(doq_consistency_alpha)
         self.doq_apply_cls_loss = bool(doq_apply_cls_loss)
+        self.doq_consistency_scope = doq_consistency_scope
+        self.doq_consistency_quality_type = doq_consistency_quality_type
+        self.doq_consistency_point_sigma = point_sigma
 
         # DM-Count distribution-matching loss components.
         self.dm_stride = dm_stride
@@ -1226,7 +1257,11 @@ class SetCriterion(nn.Module):
 
     def _release_unused_doq_out(self, outputs):
         """Detach DOQ ranking tensors when the selected loss does not consume them."""
-        if self.doq_cls_loss_type != "localization_consistency":
+        if (
+            self.doq_apply_cls_loss
+            and self.doq_cls_loss_type == "logit_scale"
+            and outputs.get("interm_outputs", None) is not None
+        ):
             return
         doq_out = outputs.get("doq_out", None)
         if doq_out is None:
@@ -1241,6 +1276,15 @@ class SetCriterion(nn.Module):
                 for key, val in list(vars(doq_out).items()):
                     setattr(doq_out, key, detach_tensor_container(val))
         outputs["doq_out"] = None
+
+    def _use_doq_localization_consistency(self, outputs, stage: str) -> bool:
+        if not self.doq_apply_cls_loss:
+            return False
+        if self.doq_cls_loss_type != "localization_consistency":
+            return False
+        if outputs.get("doq_out", None) is None:
+            return False
+        return stage == "interm" or self.doq_consistency_scope == "all"
 
     def _prepare_doq_classification(self, outputs):
         """Attach the configured DOQ modifier after intermediate matching."""
@@ -1258,7 +1302,7 @@ class SetCriterion(nn.Module):
             interm_outputs["doq_logit_scale"] = torch.clamp(
                 selected_m, min=0.0
             ).unsqueeze(-1)
-        else:
+        elif self._use_doq_localization_consistency(outputs, stage="interm"):
             interm_outputs["doq_localization_consistency"] = True
 
     def _loss_labels(self, outputs, targets, indices, num_boxes):
@@ -1270,10 +1314,31 @@ class SetCriterion(nn.Module):
             outputs, targets, indices, num_boxes
         )
 
+    def _compute_localization_quality(self, src_boxes, target_boxes):
+        """Compute detached per-match localization quality scores in [0, 1]."""
+        if src_boxes.shape[0] == 0:
+            return src_boxes.new_zeros((0,))
+        if self.doq_consistency_quality_type == "box_iou":
+            ious, _ = box_ops.box_iou(
+                box_ops.box_cxcywh_to_xyxy(src_boxes),
+                box_ops.box_cxcywh_to_xyxy(target_boxes),
+            )
+            return torch.diag(ious).clamp(0.0, 1.0).detach()
+
+        center_dist = torch.linalg.norm(
+            (src_boxes[:, :2] - target_boxes[:, :2]).float(), dim=-1
+        )
+        sigma = self.doq_consistency_point_sigma
+        if self.doq_consistency_quality_type == "point_exp":
+            quality = torch.exp(-center_dist / sigma)
+        else:
+            quality = torch.exp(-0.5 * (center_dist / sigma) ** 2)
+        return quality.clamp(0.0, 1.0).detach()
+
     def token_sigmoid_localization_consistency_loss(
         self, outputs, targets, indices, num_boxes
     ):
-        """Align selected encoder classification with detached localization IoU."""
+        """Align classification with detached localization quality."""
         pred_logits = outputs["pred_logits"]
         new_targets = outputs["one_hot"].to(
             device=pred_logits.device, dtype=pred_logits.dtype
@@ -1286,13 +1351,9 @@ class SetCriterion(nn.Module):
         target_boxes = torch.cat(
             [t["boxes"][i] for t, (_, i) in zip(targets, indices)], dim=0
         )
-        ious, _ = box_ops.box_iou(
-            box_ops.box_cxcywh_to_xyxy(src_boxes),
-            box_ops.box_cxcywh_to_xyxy(target_boxes),
-        )
-        ious = torch.diag(ious).detach()
+        quality = self._compute_localization_quality(src_boxes, target_boxes)
         target_score_o = new_targets.new_zeros(bs, num_queries, 1)
-        target_score_o[idx] = ious.to(pred_logits.dtype).unsqueeze(-1)
+        target_score_o[idx] = quality.to(pred_logits.dtype).unsqueeze(-1)
         target_score = new_targets * target_score_o
 
         valid_mask = torch.isfinite(pred_logits)
@@ -1376,6 +1437,8 @@ class SetCriterion(nn.Module):
             tgt_ids[i] = tgt_ids[i][indices[i][1]]
             one_hot[i, indices[i][0]] = label_map_list[i][tgt_ids[i]].to(torch.long)
         outputs["one_hot"] = one_hot
+        if self._use_doq_localization_consistency(outputs, stage="final"):
+            outputs["doq_localization_consistency"] = True
         if return_indices:
             indices0_copy = indices
             indices_list = []
@@ -1430,6 +1493,8 @@ class SetCriterion(nn.Module):
                     )
                 aux_outputs["one_hot"] = one_hot_aux
                 aux_outputs["text_mask"] = outputs["text_mask"]
+                if self._use_doq_localization_consistency(outputs, stage="aux"):
+                    aux_outputs["doq_localization_consistency"] = True
                 if return_indices:
                     indices_list.append(indices)
                 for loss in self.losses:
@@ -1690,6 +1755,13 @@ def build_groundingdino(args):
         doq_cls_loss_type=getattr(args, "doq_cls_loss_type", "logit_scale"),
         doq_consistency_alpha=getattr(args, "doq_consistency_alpha", 0.75),
         doq_apply_cls_loss=getattr(args, "doq_apply_cls_loss", True),
+        doq_consistency_scope=getattr(args, "doq_consistency_scope", "interm"),
+        doq_consistency_quality_type=getattr(
+            args, "doq_consistency_quality_type", "box_iou"
+        ),
+        doq_consistency_point_sigma=getattr(
+            args, "doq_consistency_point_sigma", 0.1
+        ),
     )
     criterion.to(device)
     postprocessors = {
