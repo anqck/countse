@@ -35,7 +35,6 @@ def _build_criterion(loss_doq_weight: float = 0.0) -> SetCriterion:
         "loss_ce_interm": 1.0,
         "loss_bbox_interm": 1.0,
         "loss_giou_interm": 0.0,
-        "loss_doq": loss_doq_weight,
     }
     return SetCriterion(
         matcher=matcher,
@@ -43,6 +42,9 @@ def _build_criterion(loss_doq_weight: float = 0.0) -> SetCriterion:
         focal_alpha=0.25,
         focal_gamma=2.0,
         losses=["labels", "boxes"],
+        doq_cls_loss_type=(
+            "logit_scale" if loss_doq_weight > 0 else "localization_consistency"
+        ),
     )
 
 
@@ -144,8 +146,8 @@ class TestSetCriterionDOQRelease(unittest.TestCase):
 
                 self.assertIn("doq_out", outputs)
                 self.assertIsNone(outputs["doq_out"])
-                self.assertEqual(losses["loss_doq"].item(), 0.0)
-                self.assertIsNone(losses["loss_doq"].grad_fn)
+                self.assertNotIn("loss_doq", losses)
+                self.assertIsNotNone(losses["loss_ce_interm"].grad_fn)
 
                 for field in (
                     "uncertainty",
@@ -228,10 +230,11 @@ class TestSetCriterionDOQRelease(unittest.TestCase):
 
         self.assertIs(outputs["doq_out"], retained_doq)
         self.assertIsNotNone(retained_doq.ranking_metric.grad_fn)
-        self.assertIsNotNone(losses["loss_doq"].grad_fn)
-        self.assertGreater(losses["loss_doq"].item(), 0.0)
+        self.assertNotIn("loss_doq", losses)
+        self.assertIsNotNone(losses["loss_ce_interm"].grad_fn)
+        self.assertGreater(losses["loss_ce_interm"].item(), 0.0)
 
-        (losses["loss_doq"] * criterion.weight_dict["loss_doq"]).backward()
+        (losses["loss_ce_interm"] * criterion.weight_dict["loss_ce_interm"]).backward()
         self.assertIsNotNone(sources["doq_only_src"].grad)
         self.assertIsNotNone(sources["density_src"].grad)
 
@@ -269,16 +272,15 @@ class TestSetCriterionDOQRelease(unittest.TestCase):
         self.assertEqual(delegating_doq.detach_calls, 1)
         self.assertIsNone(outputs["doq_out"])
 
-        # Direct loss_doq call with weight=0 also delegates and clears outputs["doq_out"].
+        # Direct release also delegates and clears outputs["doq_out"].
         outputs_direct, targets_d, _, _, _ = _make_criterion_inputs(
             device, include_interm=True, dict_like_doq=True
         )
         delegating_direct = _DelegatingDOQ(**outputs_direct["doq_out"])
         outputs_direct["doq_out"] = delegating_direct
-        res = criterion_zero.loss_doq(outputs_direct, targets_d, indices=[], num_boxes=1.0)
+        criterion_zero._release_unused_doq_out(outputs_direct)
         self.assertEqual(delegating_direct.detach_calls, 1)
         self.assertIsNone(outputs_direct["doq_out"])
-        self.assertEqual(res["loss_doq"].item(), 0.0)
 
         # 2. Positive loss_doq must not call detach_tensors().
         criterion_pos = _build_criterion(loss_doq_weight=1.5)
@@ -377,7 +379,7 @@ class TestSetCriterionDOQRelease(unittest.TestCase):
         cfg.doq_grid_size = 4
         cfg.doq_qmin = 0
         cfg.doq_qmax = 0
-        cfg.doq_loss_coef = 0.0
+        cfg.doq_cls_loss_type = "localization_consistency"
 
         worktree_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         for rel in (
@@ -517,115 +519,31 @@ class TestSetCriterionDOQRelease(unittest.TestCase):
 
 
 class TestDOQConfigGuard(unittest.TestCase):
-    @staticmethod
-    def _make_capturing_logger():
-        logger = logging.getLogger("test_ticket_02_doq_guard")
-        logger.handlers.clear()
-        logger.setLevel(logging.DEBUG)
-        logger.propagate = False
-        records = []
+    def test_accepts_both_classification_variants(self):
+        from util.doq_config_guard import validate_doq_config
 
-        class _ListHandler(logging.Handler):
-            def emit(self, record):
-                records.append(record)
+        for loss_type in ("logit_scale", "localization_consistency"):
+            with self.subTest(loss_type=loss_type):
+                args = SimpleNamespace(doq_cls_loss_type=loss_type)
+                self.assertEqual(validate_doq_config(args), loss_type)
 
-        logger.addHandler(_ListHandler())
-        return logger, records
+    def test_rejects_unknown_classification_variant(self):
+        from util.doq_config_guard import validate_doq_config
 
-    def test_warns_three_times_via_logger_before_synchronous_sleep(self):
-        from util.doq_config_guard import warn_if_doq_loss_disabled
+        with self.assertRaisesRegex(ValueError, "doq_cls_loss_type"):
+            validate_doq_config(SimpleNamespace(doq_cls_loss_type="unknown"))
 
-        for args in (
-            SimpleNamespace(use_dynamic_query_selection=True, doq_loss_coef=0.0),
-            SimpleNamespace(use_dynamic_query_selection=True, doq_loss_coef=0),
-            SimpleNamespace(use_dynamic_query_selection=True),
-        ):
-            with self.subTest(args=args):
-                logger, records = self._make_capturing_logger()
-                events = []
+    def test_rejects_legacy_additive_loss_weight(self):
+        from util.doq_config_guard import validate_doq_config
 
-                def fake_sleep(seconds):
-                    events.append(("sleep", seconds, len(records)))
+        with self.assertRaisesRegex(ValueError, "doq_loss_coef"):
+            validate_doq_config(SimpleNamespace(doq_loss_coef=1.0))
 
-                warn_if_doq_loss_disabled(args, logger=logger, sleep_fn=fake_sleep)
+    def test_accepts_legacy_zero_weight_for_config_compatibility(self):
+        from util.doq_config_guard import validate_doq_config
 
-                self.assertEqual(len(records), 3)
-                for rec in records:
-                    self.assertEqual(rec.levelno, logging.WARNING)
-                    msg = rec.getMessage()
-                    self.assertIn("use_dynamic_query_selection", msg)
-                    self.assertIn("doq_loss_coef", msg)
-                self.assertEqual(events, [("sleep", 3, 3)])
-
-    def test_falls_back_to_flushed_stderr_when_logger_is_none(self):
-        from util.doq_config_guard import warn_if_doq_loss_disabled
-
-        args = SimpleNamespace(use_dynamic_query_selection=True, doq_loss_coef=0.0)
-        sleep_calls = []
-
-        class _TrackingStderr(io.StringIO):
-            def __init__(self):
-                super().__init__()
-                self.flush_count = 0
-
-            def flush(self):
-                self.flush_count += 1
-                super().flush()
-
-        tracking_err = _TrackingStderr()
-        with contextlib.redirect_stderr(tracking_err):
-            warn_if_doq_loss_disabled(
-                args, logger=None, sleep_fn=lambda sec: sleep_calls.append(sec)
-            )
-
-        lines = [line for line in tracking_err.getvalue().splitlines() if line.strip()]
-        self.assertEqual(len(lines), 3)
-        for line in lines:
-            self.assertIn("doq_loss_coef", line)
-        self.assertGreaterEqual(tracking_err.flush_count, 3)
-        self.assertEqual(sleep_calls, [3])
-
-    def test_real_wall_clock_three_second_stall_with_default_sleep(self):
-        from util.doq_config_guard import warn_if_doq_loss_disabled
-
-        logger, records = self._make_capturing_logger()
-        args = SimpleNamespace(use_dynamic_query_selection=True, doq_loss_coef=0.0)
-
-        start = time.monotonic()
-        warn_if_doq_loss_disabled(args, logger=logger)
-        elapsed = time.monotonic() - start
-
-        self.assertEqual(len(records), 3)
-        self.assertGreaterEqual(elapsed, 2.9)
-
-    def test_no_warnings_and_no_stall_when_doq_disabled_or_coef_positive(self):
-        from util.doq_config_guard import warn_if_doq_loss_disabled
-
-        cases = [
-            SimpleNamespace(use_dynamic_query_selection=False, doq_loss_coef=0.0),
-            SimpleNamespace(use_dynamic_query_selection=False, doq_loss_coef=1.0),
-            SimpleNamespace(use_dynamic_query_selection=True, doq_loss_coef=0.5),
-            SimpleNamespace(use_dynamic_query_selection=True, doq_loss_coef=1.5),
-            SimpleNamespace(doq_loss_coef=0.0),
-        ]
-        for args in cases:
-            with self.subTest(args=args):
-                logger, records = self._make_capturing_logger()
-                sleep_calls = []
-                err_buf = io.StringIO()
-
-                start = time.monotonic()
-                with contextlib.redirect_stderr(err_buf):
-                    warn_if_doq_loss_disabled(
-                        args, logger=logger, sleep_fn=lambda sec: sleep_calls.append(sec)
-                    )
-                    warn_if_doq_loss_disabled(args, logger=None)
-                elapsed = time.monotonic() - start
-
-                self.assertEqual(records, [])
-                self.assertEqual(err_buf.getvalue(), "")
-                self.assertEqual(sleep_calls, [])
-                self.assertLess(elapsed, 0.5)
+        args = SimpleNamespace(doq_loss_coef=0.0)
+        self.assertEqual(validate_doq_config(args), "logit_scale")
 
 
 class TestMainDOQConfigGuard(unittest.TestCase):
@@ -713,32 +631,20 @@ class TestMainDOQConfigGuard(unittest.TestCase):
 
         return log_text, sleep_calls
 
-    def test_main_invokes_guard_after_config_merge_and_setup_logger(self):
+    def test_main_accepts_both_variants_without_warning_delay(self):
         main_mod = self._import_main()
 
-        log_text, sleep_calls = self._run_main_until_model_build(
-            main_mod,
-            options={"use_dynamic_query_selection": True, "doq_loss_coef": 0.0},
-        )
-        warning_lines = [
-            line for line in log_text.splitlines() if "WARNING" in line and "doq_loss_coef" in line
-        ]
-        self.assertEqual(len(warning_lines), 3, f"Expected 3 warnings in log, got:\n{log_text}")
-        self.assertIn(3, sleep_calls)
-
-        for quiet_options in (
-            {"use_dynamic_query_selection": False, "doq_loss_coef": 0.0},
-            {"use_dynamic_query_selection": True, "doq_loss_coef": 1.0},
-        ):
-            with self.subTest(options=quiet_options):
-                quiet_log, quiet_sleeps = self._run_main_until_model_build(
-                    main_mod, options=quiet_options
+        for loss_type in ("logit_scale", "localization_consistency"):
+            with self.subTest(loss_type=loss_type):
+                log_text, sleep_calls = self._run_main_until_model_build(
+                    main_mod,
+                    options={
+                        "use_dynamic_query_selection": True,
+                        "doq_cls_loss_type": loss_type,
+                    },
                 )
-                self.assertEqual(
-                    [l for l in quiet_log.splitlines() if "doq_loss_coef" in l and "WARNING" in l],
-                    [],
-                )
-                self.assertEqual([s for s in quiet_sleeps if s > 0], [])
+                self.assertNotIn("doq_loss_coef", log_text)
+                self.assertEqual([s for s in sleep_calls if s > 0], [])
 
 
 if __name__ == "__main__":

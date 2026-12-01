@@ -820,6 +820,8 @@ class SetCriterion(nn.Module):
         gl_d_point: str = "l1",
         gl_d_pixel: str = "l2",
         gl_norm_mode: str = "unit",
+        doq_cls_loss_type: str = "logit_scale",
+        doq_consistency_alpha: float = 0.75,
     ):
         """Create the criterion.
         Parameters:
@@ -827,6 +829,10 @@ class SetCriterion(nn.Module):
             weight_dict: dict containing as key the names of the losses and as values their relative weight.
             losses: list of all the losses to be applied. See get_loss for list of available losses.
             focal_alpha: alpha in Focal Loss
+            doq_cls_loss_type: Encoder DOQ objective, either "logit_scale" or
+                "localization_consistency".
+            doq_consistency_alpha: Negative-token varifocal weight used by
+                "localization_consistency".
 
         DM-Count loss parameters (only used when `loss_dm` weight > 0):
             dm_ot_reg: Sinkhorn entropic regularization strength.
@@ -852,6 +858,10 @@ class SetCriterion(nn.Module):
         self.losses = losses
         self.focal_alpha = focal_alpha
         self.focal_gamma = focal_gamma
+        if doq_cls_loss_type not in {"logit_scale", "localization_consistency"}:
+            raise ValueError(f"Unknown DOQ classification loss type: {doq_cls_loss_type}")
+        self.doq_cls_loss_type = doq_cls_loss_type
+        self.doq_consistency_alpha = float(doq_consistency_alpha)
 
         # DM-Count distribution-matching loss components.
         self.dm_stride = dm_stride
@@ -938,6 +948,13 @@ class SetCriterion(nn.Module):
         bs, n, _ = pred_logits.shape
         alpha = self.focal_alpha
         gamma = self.focal_gamma
+        logit_scale = outputs.get("doq_logit_scale", None)
+        if logit_scale is not None:
+            valid_mask = torch.isfinite(pred_logits)
+            if text_mask is not None:
+                valid_mask = valid_mask & text_mask.unsqueeze(1)
+            safe_logits = torch.where(valid_mask, pred_logits, pred_logits.new_zeros(()))
+            pred_logits = safe_logits * logit_scale
         if text_mask is not None:
             # ODVG: each sample has different mask
             text_mask = text_mask.repeat(1, pred_logits.size(1)).view(
@@ -1204,8 +1221,8 @@ class SetCriterion(nn.Module):
         }
 
     def _release_unused_doq_out(self, outputs):
-        """Detach and clear unused doq_out when loss_doq weight is zero."""
-        if self.weight_dict.get("loss_doq", 0.0) != 0:
+        """Detach DOQ ranking tensors when the selected loss does not consume them."""
+        if self.doq_cls_loss_type != "localization_consistency":
             return
         doq_out = outputs.get("doq_out", None)
         if doq_out is None:
@@ -1221,50 +1238,86 @@ class SetCriterion(nn.Module):
                     setattr(doq_out, key, detach_tensor_container(val))
         outputs["doq_out"] = None
 
-    def loss_doq(self, outputs, targets, indices, num_boxes):
-        """Eq. 8 in Ha et al. (2025): L_cls(M(X_hat) * c_hat, c) for DOQ selected queries."""
-        self._release_unused_doq_out(outputs)
-
+    def _prepare_doq_classification(self, outputs):
+        """Attach the configured DOQ modifier after intermediate matching."""
         doq_out = outputs.get("doq_out", None)
-        if doq_out is None or "interm_outputs" not in outputs:
-            dev = outputs["pred_logits"].device if "pred_logits" in outputs else torch.device("cpu")
-            return {"loss_doq": torch.zeros((), device=dev)}
+        interm_outputs = outputs.get("interm_outputs", None)
+        if doq_out is None or interm_outputs is None:
+            return
 
-        interm_outputs = outputs["interm_outputs"]
-        if "one_hot" not in interm_outputs:
-            dev = outputs["pred_logits"].device if "pred_logits" in outputs else torch.device("cpu")
-            return {"loss_doq": torch.zeros((), device=dev)}
+        if self.doq_cls_loss_type == "logit_scale":
+            selected_m = torch.gather(
+                doq_out.ranking_metric, 1, doq_out.selected_indices
+            )
+            interm_outputs["doq_logit_scale"] = torch.clamp(
+                selected_m, min=0.0
+            ).unsqueeze(-1)
+        else:
+            interm_outputs["doq_localization_consistency"] = True
 
-        pred_logits = interm_outputs["pred_logits"]
-        text_mask = interm_outputs.get("text_mask", None)
-        selected_m = torch.gather(doq_out.ranking_metric, 1, doq_out.selected_indices)
-        m_factor = torch.clamp(selected_m, min=0.0).unsqueeze(-1)
+    def _loss_labels(self, outputs, targets, indices, num_boxes):
+        if outputs.get("doq_localization_consistency", False):
+            return self.token_sigmoid_localization_consistency_loss(
+                outputs, targets, indices, num_boxes
+            )
+        return self.token_sigmoid_binary_focal_loss(
+            outputs, targets, indices, num_boxes
+        )
+
+    def token_sigmoid_localization_consistency_loss(
+        self, outputs, targets, indices, num_boxes
+    ):
+        """Align selected encoder classification with detached localization IoU."""
+        pred_logits = outputs["pred_logits"]
+        new_targets = outputs["one_hot"].to(
+            device=pred_logits.device, dtype=pred_logits.dtype
+        )
+        text_mask = outputs.get("text_mask", None)
+        bs, num_queries, _ = pred_logits.shape
+
+        idx = self._get_src_permutation_idx(indices)
+        src_boxes = outputs["pred_boxes"][idx]
+        target_boxes = torch.cat(
+            [t["boxes"][i] for t, (_, i) in zip(targets, indices)], dim=0
+        )
+        ious, _ = box_ops.box_iou(
+            box_ops.box_cxcywh_to_xyxy(src_boxes),
+            box_ops.box_cxcywh_to_xyxy(target_boxes),
+        )
+        ious = torch.diag(ious).detach()
+        target_score_o = new_targets.new_zeros(bs, num_queries, 1)
+        target_score_o[idx] = ious.to(pred_logits.dtype).unsqueeze(-1)
+        target_score = new_targets * target_score_o
+
         valid_mask = torch.isfinite(pred_logits)
         if text_mask is not None:
             valid_mask = valid_mask & text_mask.unsqueeze(1)
         safe_logits = torch.where(valid_mask, pred_logits, pred_logits.new_zeros(()))
-        mod_logits = safe_logits * m_factor
-
-        mod_outputs = {
-            "pred_logits": mod_logits,
-            "one_hot": interm_outputs["one_hot"],
-            "text_mask": text_mask,
-        }
-        res = self.token_sigmoid_binary_focal_loss(
-            mod_outputs, targets, indices, num_boxes
+        pred_score = torch.sigmoid(safe_logits).detach()
+        weight = (
+            self.doq_consistency_alpha
+            * pred_score.pow(self.focal_gamma)
+            * (1 - new_targets)
+            + target_score
         )
-        return {"loss_doq": res["loss_ce"]}
+        loss = F.binary_cross_entropy_with_logits(
+            safe_logits, target_score, weight=weight, reduction="none"
+        )
+        loss = torch.where(valid_mask, loss, loss.new_zeros(()))
+
+        total_num_pos = sum(len(batch_indices[0]) for batch_indices in indices)
+        loss = loss.sum() / max(total_num_pos, 1.0)
+        return {"loss_ce": loss}
 
     def get_loss(self, loss, outputs, targets, indices, num_boxes, **kwargs):
         loss_map = {
-            "labels": self.token_sigmoid_binary_focal_loss,
+            "labels": self._loss_labels,
             "cardinality": self.loss_cardinality,
             "boxes": self.loss_boxes,
             "density": self.loss_density_count,
             "density_l2": self.loss_density,
             "dm": self.loss_distribution_matching,
             "generalized": self.loss_generalized,
-            "doq": self.loss_doq,
         }
         assert loss in loss_map, f"do you really want to compute {loss} loss?"
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
@@ -1403,6 +1456,7 @@ class SetCriterion(nn.Module):
                 )
             interm_outputs["one_hot"] = one_hot_aux
             interm_outputs["text_mask"] = outputs["text_mask"]
+            self._prepare_doq_classification(outputs)
             if return_indices:
                 indices_list.append(indices)
             for loss in self.losses:
@@ -1412,11 +1466,6 @@ class SetCriterion(nn.Module):
                 )
                 l_dict = {k + f"_interm": v for k, v in l_dict.items()}
                 losses.update(l_dict)
-
-            if "doq_out" in outputs and outputs["doq_out"] is not None:
-                losses.update(
-                    self.get_loss("doq", outputs, targets, indices, num_boxes)
-                )
 
         self._release_unused_doq_out(outputs)
 
@@ -1608,7 +1657,6 @@ def build_groundingdino(args):
     weight_dict["loss_dm.ot"] = getattr(args, "density_dm_loss_ot_coef", 0.0)
     weight_dict["loss_dm.tv"] = getattr(args, "density_dm_loss_tv_coef", 0.0)
     weight_dict["loss_generalized"] = getattr(args, "density_gl_loss_coef", 0.0)
-    weight_dict["loss_doq"] = getattr(args, "doq_loss_coef", 0.0)
 
     # losses = ['labels', 'boxes', 'cardinality']
     losses = ["labels", "boxes"]
@@ -1633,6 +1681,8 @@ def build_groundingdino(args):
         gl_d_point=getattr(args, "density_gl_d_point", "l1"),
         gl_d_pixel=getattr(args, "density_gl_d_pixel", "l2"),
         gl_norm_mode=getattr(args, "density_gl_norm_mode", "unit"),
+        doq_cls_loss_type=getattr(args, "doq_cls_loss_type", "logit_scale"),
+        doq_consistency_alpha=getattr(args, "doq_consistency_alpha", 0.75),
     )
     criterion.to(device)
     postprocessors = {

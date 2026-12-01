@@ -215,4 +215,7 @@ doq_beta = 1.0
 doq_grid_size = 4
 doq_qmin = 0
 doq_qmax = 0
-doq_loss_coef = 0.0
+# Encoder classification variant: "logit_scale" or "localization_consistency".
+doq_cls_loss_type = "logit_scale"
+# Varifocal alpha used only by "localization_consistency".
+doq_consistency_alpha = 0.75

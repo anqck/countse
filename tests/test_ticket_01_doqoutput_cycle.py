@@ -62,7 +62,9 @@ def _build_small_groundingdino(device: torch.device, doq_loss_coef: float = 0.0)
     cfg.doq_grid_size = 4
     cfg.doq_qmin = 0
     cfg.doq_qmax = 0
-    cfg.doq_loss_coef = doq_loss_coef
+    cfg.doq_cls_loss_type = (
+        "logit_scale" if doq_loss_coef > 0 else "localization_consistency"
+    )
     cfg.text_encoder_type = _resolve_bert_path()
     model, criterion, postprocessors = build_groundingdino(cfg)
     return model.to(device), criterion.to(device), postprocessors
