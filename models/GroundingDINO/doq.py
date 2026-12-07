@@ -28,6 +28,9 @@ class DOQOutput(dict):
         ranking_metric (Tensor): Metric M(X_hat) = alpha * U + beta * D of shape [bs, sum(H_i * W_i)].
         level_quotas (Tensor): Allocated integer query budgets per feature level of shape [bs, n_levels].
         region_quotas (List[Tensor]): Allocated integer query quotas per region for each level.
+        spatial_shapes (Tensor): Feature level spatial shapes (H_l, W_l) of shape [n_levels, 2].
+        grid_size (Tuple[int, int]): Regional grid partitioning shape (g_h, g_w).
+        mask_flatten (Optional[Tensor]): Flattened padding mask of shape [bs, sum(H_i * W_i)], True = invalid/padded.
     """
 
     def __getattr__(self, name: str) -> Any:
@@ -776,6 +779,12 @@ class DynamicObjectQuerySelection(nn.Module):
             for lvl in range(n_levels)
         ]
 
+        if isinstance(self.g, (tuple, list)):
+            grid_size = (max(1, int(self.g[0])), max(1, int(self.g[1])))
+        else:
+            g_int = max(1, int(self.g))
+            grid_size = (g_int, g_int)
+
         return DOQOutput(
             selected_memory=selected_memory,
             selected_indices=selected_indices,
@@ -788,6 +797,9 @@ class DynamicObjectQuerySelection(nn.Module):
             ranking_metric=ranking_metric,
             level_quotas=level_quotas_batch,
             region_quotas=stacked_region_quotas,
+            spatial_shapes=spatial_shapes_tensor.detach(),
+            grid_size=grid_size,
+            mask_flatten=mask_flatten.detach() if mask_flatten is not None else None,
         )
 
 

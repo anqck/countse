@@ -80,6 +80,11 @@ def get_args_parser():
         action="store_true",
         help="visualise predicted density map on image (eval mode only)",
     )
+    parser.add_argument(
+        "--visualise_doq",
+        action="store_true",
+        help="visualise DOQ query allocation across feature levels (eval mode only)",
+    )
 
     # distributed training parameters
     parser.add_argument(

@@ -24,6 +24,7 @@ from datasets.cocogrounding_eval import CocoGroundingEvaluator
 from datasets.panoptic_eval import PanopticEvaluator
 from util.utils import to_device, renorm
 from util.density_vis import visualise_output_and_save
+from util.doq_vis import visualise_doq_and_save
 
 
 def make_interval_nested(df, intervals):
@@ -485,6 +486,45 @@ def evaluate(
                 )
 
                 # assert 1 == 0
+
+        if args.eval and getattr(args, "visualise_doq", False):
+            doq_out = outputs.get("doq_out", None)
+            if doq_out is not None:
+                doq_vis_dir = (
+                    os.path.join(output_dir, "doq_vis")
+                    if output_dir
+                    else os.path.join(os.getcwd(), "doq_vis")
+                )
+                os.makedirs(doq_vis_dir, exist_ok=True)
+                for j, t in enumerate(targets):
+                    h, w = int(t["size"][0]), int(t["size"][1])
+                    img = (
+                        renorm(samples.tensors[j, :, :h, :w].detach().cpu())
+                        .permute(1, 2, 0)
+                        .clamp(0, 1)
+                        .numpy()
+                    )
+                    dm_vis = None
+                    if "density_map" in outputs and outputs["density_map"] is not None:
+                        dm_vis = (
+                            outputs["density_map"][j, 0, : max(1, h // 8), : max(1, w // 8)]
+                            .detach()
+                            .cpu()
+                        )
+                    img_id = int(t["image_id"].item())
+                    visualise_doq_and_save(
+                        doq_out,
+                        os.path.join(doq_vis_dir, f"{img_id}.png"),
+                        sample_idx=j,
+                        source_image=img,
+                        density_map=dm_vis,
+                        gt_count=len(t["boxes"]),
+                        title_prefix=f"Image {img_id}",
+                    )
+            elif id == 0:
+                print(
+                    "Warning: --visualise_doq was enabled, but outputs contain no 'doq_out' (DOQ disabled)."
+                )
 
         abs_err, density_abs_err = get_count_errs(
             samples,
